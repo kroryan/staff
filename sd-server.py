@@ -83,69 +83,89 @@ def parse_progress(line, total_steps, start_time):
     
     line_lower = line.lower()
     
-    # Buscar patrones como "step 5/20" o similar
-    step_match = re.search(r'step[:\s]+(\d+)[/\s]+(\d+)', line, re.IGNORECASE)
-    if step_match:
-        current = int(step_match.group(1))
-        total = int(step_match.group(2))
-        generation_status["current_step"] = current
-        generation_status["total_steps"] = total
-        generation_status["progress_percent"] = int((current / total) * 100)
+    # SOLO buscar el patrón EXACTO de la barra de progreso de stable-diffusion.cpp
+    # Formato correcto: "  |===>     | 5/20 - 2.5s/it"
+    progress_bar_match = re.search(r'\s*\|[=>\s]+\|\s*(\d+)/(\d+)\s*-\s*([\d.]+)([si]t?/[si]t?)', line)
+    
+    if progress_bar_match:
+        current = int(progress_bar_match.group(1))
+        total = int(progress_bar_match.group(2))
+        time_value = float(progress_bar_match.group(3))
+        time_unit = progress_bar_match.group(4)
         
-        # Calcular tiempo estimado basado en steps
-        elapsed = time.time() - start_time
-        if current > 0:
-            avg_time_per_step = elapsed / current
-            remaining_steps = total - current
-            estimated_remaining = remaining_steps * avg_time_per_step
-            generation_status["estimated_time"] = f"~{int(estimated_remaining/60)}m {int(estimated_remaining%60)}s restantes"
-        return True
+        # Solo actualizar si es un progreso válido de sampling (no tokenizer ni otros)
+        if total <= 50 and total >= 1:  # Los steps de sampling suelen ser 1-50
+            generation_status["current_step"] = current
+            generation_status["total_steps"] = total
+            generation_status["progress_percent"] = int((current / total) * 100)
+            
+            # Calcular tiempo estimado basado en el tiempo reportado
+            time_per_step = time_value if "s/it" in time_unit else (1.0 / time_value if time_value > 0 else None)
+            
+            if time_per_step and current < total:
+                remaining_steps = total - current
+                estimated_remaining = remaining_steps * time_per_step
+                
+                if estimated_remaining > 60:
+                    mins = int(estimated_remaining / 60)
+                    secs = int(estimated_remaining % 60)
+                    generation_status["estimated_time"] = f"~{mins}m {secs}s restantes"
+                else:
+                    generation_status["estimated_time"] = f"~{int(estimated_remaining)}s restantes"
+            
+            print(f"[REAL_PROGRESS] Sampling step: {current}/{total} ({generation_status['progress_percent']}%)")
+            return True
     
     # Buscar porcentaje directo
     percent_match = re.search(r'(\d+)%', line)
     if percent_match:
-        generation_status["progress_percent"] = int(percent_match.group(1))
-        
-        # Calcular tiempo estimado basado en porcentaje
-        elapsed = time.time() - start_time
-        if generation_status["progress_percent"] > 5:
-            estimated_total = (elapsed / generation_status["progress_percent"]) * 100
-            remaining = estimated_total - elapsed
-            generation_status["estimated_time"] = f"~{int(remaining/60)}m {int(remaining%60)}s restantes"
-        return True
+        percent = int(percent_match.group(1))
+        # Solo actualizar si es un progreso válido (no un mensaje de debug que casualemente tenga %)
+        if 0 <= percent <= 100:
+            generation_status["progress_percent"] = percent
+            
+            # Calcular tiempo estimado basado en porcentaje
+            elapsed = time.time() - start_time
+            if generation_status["progress_percent"] > 5:
+                estimated_total = (elapsed / generation_status["progress_percent"]) * 100
+                remaining = estimated_total - elapsed
+                generation_status["estimated_time"] = f"~{int(remaining/60)}m {int(remaining%60)}s restantes"
+            return True
     
-    # Detectar fases específicas del proceso
-    if "loading model" in line_lower or "loading weights" in line_lower:
-        generation_status["progress_percent"] = 5
+    # Detectar fases específicas usando patrones más precisos
+    if "[info]" in line_lower and any(phrase in line_lower for phrase in ["loading model", "loading checkpoint"]):
+        if generation_status["progress_percent"] < 5:
+            generation_status["progress_percent"] = 5
         generation_status["progress"] = "🔄 Cargando modelo..."
         generation_status["phase"] = "loading"
         return True
-    elif "building graph" in line_lower or "preparing" in line_lower:
-        generation_status["progress_percent"] = 10
-        generation_status["progress"] = "🏗️ Preparando generación..."
+    elif "[info]" in line_lower and "get_learned_condition completed" in line_lower:
+        if generation_status["progress_percent"] < 15:
+            generation_status["progress_percent"] = 15
+        generation_status["progress"] = "🏗️ Procesando condiciones..."
         generation_status["phase"] = "preparing"
         return True
-    elif "sampling" in line_lower or "generating" in line_lower:
-        # Si no tenemos info específica, incrementar gradualmente
+    elif "[info]" in line_lower and "sampling using" in line_lower:
         if generation_status["progress_percent"] < 20:
             generation_status["progress_percent"] = 20
-        elif generation_status["progress_percent"] < 90:
-            generation_status["progress_percent"] += 2
+        generation_status["progress"] = "🎨 Iniciando sampling..."
+        generation_status["phase"] = "sampling"
+        return True
+    elif "[info]" in line_lower and "generating image:" in line_lower:
+        if generation_status["progress_percent"] < 25:
+            generation_status["progress_percent"] = 25
         generation_status["progress"] = "🎨 Generando imagen..."
         generation_status["phase"] = "sampling"
-        
-        # Estimación temporal básica
-        elapsed = time.time() - start_time
-        generation_status["elapsed_time"] = elapsed
-        if generation_status["progress_percent"] > 20:
-            estimated_total = (elapsed / (generation_status["progress_percent"] - 15)) * 85 + elapsed
-            remaining = max(0, estimated_total - elapsed)
-            generation_status["estimated_time"] = f"~{int(remaining/60)}m {int(remaining%60)}s restantes"
         return True
-    elif "saving" in line_lower or "writing" in line_lower:
+    elif "[info]" in line_lower and any(phrase in line_lower for phrase in ["save image to", "saving"]):
         generation_status["progress_percent"] = 95
         generation_status["progress"] = "💾 Guardando imagen..."
         generation_status["phase"] = "saving"
+        return True
+    elif "[info]" in line_lower and any(phrase in line_lower for phrase in ["txt2img completed", "generation completed"]):
+        generation_status["progress_percent"] = 100
+        generation_status["progress"] = "✅ Proceso completado"
+        generation_status["phase"] = "completed"
         return True
     
     return False
@@ -183,7 +203,8 @@ def generate_image_async(model_path, prompt, negative_prompt, steps, width, heig
             "--cfg-scale", str(cfg_scale),
             "-t", "4",
             "--sampling-method", "euler_a",
-            "-v"
+            "-v",  # verbose para más output
+            "--color"  # forzar output coloreado que puede incluir más info
         ]
         
         if negative_prompt:
@@ -195,13 +216,15 @@ def generate_image_async(model_path, prompt, negative_prompt, steps, width, heig
         generation_status["progress"] = "🔄 Preparando comando..."
         generation_status["progress_percent"] = 1
         
-        # Ejecutar comando
+        # Ejecutar comando con mejor captura de output
+        print(f"[INFO] Ejecutando comando: {' '.join(cmd)}")
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             universal_newlines=True,
-            bufsize=1
+            bufsize=0,  # Sin buffer para captura en tiempo real
+            env=dict(os.environ, TERM='xterm-256color')  # Forzar terminal con colores
         )
         
         phase_times["process_started"] = time.time()
@@ -213,26 +236,47 @@ def generate_image_async(model_path, prompt, negative_prompt, steps, width, heig
             if line_clean:
                 current_time = time.time()
                 
+                # Debug: Solo mostrar líneas importantes (no todos los logs de debug)
+                if not line_clean.startswith("[DEBUG]") or "sampling" in line_clean or "|" in line_clean:
+                    print(f"[OUTPUT] {line_clean}")
+                
                 # Si parse_progress devuelve True, significa que encontró info útil
                 progress_updated = parse_progress(line_clean, steps, start_time)
                 
                 # Si no se actualizó el progreso con parse_progress, actualizar el mensaje
                 if not progress_updated:
                     generation_status["progress"] = line_clean
+                    
+                    # Si estamos en fase de sampling pero no tenemos progreso real, 
+                    # simular progreso basado en tiempo
+                    if generation_status["phase"] == "sampling" and generation_status["current_step"] == 0:
+                        elapsed = current_time - start_time
+                        # Estimar progreso basado en tiempo típico de sampling
+                        # Asumiendo ~30 segundos por step promedio en RISC-V
+                        estimated_progress = min(90, 25 + (elapsed / (steps * 30)) * 65)
+                        if estimated_progress > generation_status["progress_percent"]:
+                            generation_status["progress_percent"] = int(estimated_progress)
+                            generation_status["estimated_time"] = f"~{int((100 - estimated_progress) * steps * 30 / 100 / 60)}m restantes (estimado)"
+                else:
+                    print(f"[PROGRESS_DETECTED] Step: {generation_status['current_step']}/{generation_status['total_steps']} ({generation_status['progress_percent']}%)")
                 
                 # Actualizar tiempo transcurrido
                 generation_status["elapsed_time"] = current_time - start_time
                 
-                # Tracking específico por steps
+                # Tracking específico por steps REALES (solo cuando hay barra de progreso)
                 current_step = generation_status["current_step"]
-                if current_step > 0 and len(step_times) < current_step:
+                if (current_step > 0 and 
+                    generation_status["total_steps"] <= 50 and  # Solo steps válidos de sampling
+                    len(step_times) < current_step and
+                    generation_status["phase"] == "sampling"):
+                    
                     step_time = current_time - last_step_time
                     step_times.append(step_time)
                     last_step_time = current_time
                     
                     # Calcular tiempo promedio por step más preciso
-                    if len(step_times) >= 3:  # Usar al menos 3 samples para mejor estimación
-                        avg_step_time = sum(step_times[-5:]) / min(5, len(step_times))  # Promedio de los últimos 5
+                    if len(step_times) >= 2:  # Usar al menos 2 samples
+                        avg_step_time = sum(step_times[-3:]) / min(3, len(step_times))  # Promedio de los últimos 3
                         remaining_steps = generation_status["total_steps"] - current_step
                         estimated_remaining = remaining_steps * avg_step_time
                         
@@ -244,10 +288,9 @@ def generate_image_async(model_path, prompt, negative_prompt, steps, width, heig
                         else:
                             generation_status["estimated_time"] = f"~{int(estimated_remaining)}s restantes"
                             
-                        # Debug info
-                        print(f"[DEBUG] Step {current_step}/{generation_status['total_steps']}, "
-                              f"Tiempo por step: {avg_step_time:.2f}s, "
-                              f"ETA: {estimated_remaining:.0f}s")
+                        # Debug info para steps reales
+                        print(f"[TIMING] Step {current_step}/{generation_status['total_steps']}, "
+                              f"Avg: {avg_step_time:.1f}s/step, ETA: {estimated_remaining:.0f}s")
         
         process.wait()
         
